@@ -152,3 +152,35 @@
                           PageAllocator::kReadWriteExecute));
    }
    page_allocator->DiscardSystemPages(reinterpret_cast<void*>(mem.address()),
+--- a/deps/v8/src/heap/code-range.cc
++++ b/deps/v8/src/heap/code-range.cc
+@@ -428,7 +428,11 @@
+   }
+ 
+   if (V8_HEAP_USE_PTHREAD_JIT_WRITE_PROTECT ||
+-      V8_HEAP_USE_BECORE_JIT_WRITE_PROTECT || ThreadIsolation::Enabled()) {
++      V8_HEAP_USE_BECORE_JIT_WRITE_PROTECT || ThreadIsolation::Enabled()
++#if defined(V8_OS_IOS)
++      || true
++#endif
++      ) {
+     // iOS code pages are already RWX and don't need to be modified.
+ #if !defined(V8_TARGET_OS_IOS)
+     if (!page_allocator()->RecommitPages(embedded_blob_code_copy, code_size,
+--- a/deps/v8/src/base/page-allocator.cc
++++ b/deps/v8/src/base/page-allocator.cc
+@@ -44,10 +44,13 @@
+ 
+ void* PageAllocator::AllocatePages(void* hint, size_t size, size_t alignment,
+                                    PageAllocator::Permission access) {
+-#if !V8_HAS_PTHREAD_JIT_WRITE_PROTECT && !V8_HAS_BECORE_JIT_WRITE_PROTECT
++#if !V8_HAS_PTHREAD_JIT_WRITE_PROTECT && !V8_HAS_BECORE_JIT_WRITE_PROTECT && \
++    !V8_OS_IOS
+   // kNoAccessWillJitLater is only used on Apple Silicon. Map it to regular
+   // kNoAccess on other platforms, so code doesn't have to handle both enum
+   // values.
++  // On iOS the process may still be granted JIT at runtime (CS_DEBUGGED), and
++  // the MAP_JIT flag must reach mmap(), so keep the permission as-is there.
+   if (access == PageAllocator::kNoAccessWillJitLater) {
+     access = PageAllocator::kNoAccess;
+   }
