@@ -1,0 +1,113 @@
+name: Build iOS JIT NodeMobile (DsPlayer)
+
+# Builds a JIT-capable NodeMobile.xcframework for iOS arm64 from the
+# nodejs-mobile recipe (Node.js 24.22.1) with TurboFan + Maglev + native
+# WebAssembly compiled in (no --v8-lite-mode, no baked-in --jitless) plus the
+# V8 iOS JIT patches in ios-jit/v8-ios-jit.patch.
+#
+# Runtime policy is decided by the app: if the process is allowed to use JIT
+# (CS_DEBUGGED / dynamic-codesigning), start Node normally; otherwise launch it
+# with `--jitless` on argv (which restores the old jitless behaviour).
+#
+# Output: Release asset nodejs-mobile-ios-24.22.1-0-jit.zip containing
+# NodeMobile.xcframework (ios-arm64 only) + include/ (node headers).
+
+on:
+  push:
+    branches: [ios-jit]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios-jit:
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      NODEJS_MOBILE_FLAVOR: full
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show build environment
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcodebuild -showsdks
+          uname -m
+          python3 --version
+
+      - name: Stash ios-jit assets (materialize wipes the workspace)
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/ios-jit-keep"
+          cp -R ios-jit "$RUNNER_TEMP/ios-jit-keep"
+
+      - name: Materialize nodejs-mobile source tree
+        uses: ./.github/actions/materialize
+
+      - name: Apply V8 iOS JIT patches
+        run: |
+          set -euo pipefail
+          PATCH="$RUNNER_TEMP/ios-jit-keep/v8-ios-jit.patch"
+          git apply --stat "$PATCH"
+          git apply --check -p1 "$PATCH"
+          git apply -p1 "$PATCH"
+          echo "V8 iOS JIT patches applied"
+
+      - name: Install JIT prepare script
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/ios-jit-keep/ios_framework_prepare_jit.sh" tools/ios_framework_prepare.sh
+          chmod +x tools/ios_framework_prepare.sh
+          grep -n 'V8_LITE_MODE=\|V8_NO_TURBOFAN\|V8_DISABLE_MAGLEV\|--v8-options' tools/ios_framework_prepare.sh
+
+      - name: Build NodeMobile (arm64 device, JIT)
+        run: |
+          set -euo pipefail
+          python3.12 -m venv .
+          source bin/activate
+          python3.12 -m pip install -q setuptools
+          ./tools/ios_framework_prepare.sh arm64
+
+      - name: Package xcframework
+        run: |
+          set -euo pipefail
+          FW=out_ios_arm64/iphoneos-arm64/Release-iphoneos/NodeMobile.framework
+          test -d "$FW"
+          rm -rf out_ios_arm64/NodeMobile.xcframework
+          xcodebuild -create-xcframework -framework "$FW" -output out_ios_arm64/NodeMobile.xcframework
+          mkdir -p artifacts/include
+          cp -R out_ios_arm64/NodeMobile.xcframework artifacts/
+          ./tools/copy_libnode_headers.sh ios
+          cp -R out_ios/libnode/include/* artifacts/include/ || true
+          cd artifacts
+          zip -qry ../nodejs-mobile-ios-24.22.1-0-jit.zip NodeMobile.xcframework include
+          cd ..
+          shasum -a 256 nodejs-mobile-ios-24.22.1-0-jit.zip | tee nodejs-mobile-ios-24.22.1-0-jit.zip.sha256
+          ls -lh nodejs-mobile-ios-24.22.1-0-jit.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nodejs-mobile-ios-jit
+          path: |
+            nodejs-mobile-ios-24.22.1-0-jit.zip
+            nodejs-mobile-ios-24.22.1-0-jit.zip.sha256
+          retention-days: 90
+
+      - name: Publish release
+        if: github.ref == 'refs/heads/ios-jit'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="v24.22.1-0-ios-jit"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" nodejs-mobile-ios-24.22.1-0-jit.zip nodejs-mobile-ios-24.22.1-0-jit.zip.sha256 --clobber
+          else
+            gh release create "$TAG" \
+              --title "Node.js 24.22.1 iOS JIT (DsPlayer)" \
+              --notes "JIT-capable NodeMobile.xcframework (iOS arm64) for DsPlayer. TurboFan + Maglev + native WebAssembly compiled in; app chooses --jitless at runtime when JIT is not permitted." \
+              nodejs-mobile-ios-24.22.1-0-jit.zip nodejs-mobile-ios-24.22.1-0-jit.zip.sha256
+          fi
