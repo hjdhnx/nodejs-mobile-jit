@@ -32,7 +32,6 @@ concurrency:
 # the Build step reports result=done; only then is the framework packaged.
 env:
   DS_BUILD_BUDGET: "5400"
-  CACHE_KEY_BASE: ios-jit-out-v1-${{ hashFiles('ios-jit/*', 'upstream-base.txt', '.github/actions/materialize/**') }}
 
 jobs:
   build-ios-jit:
@@ -79,10 +78,11 @@ jobs:
       - name: Restore partial build cache
         id: cache
         uses: actions/cache/restore@v4
+        # hashFiles is only valid in step properties, not in workflow/job env.
         with:
           path: out
-          key: ${{ env.CACHE_KEY_BASE }}-${{ github.run_id }}
-          restore-keys: ${{ env.CACHE_KEY_BASE }}-
+          key: ios-jit-out-v1-${{ hashFiles('ios-jit/*', 'upstream-base.txt', '.github/actions/materialize/**') }}-${{ github.run_id }}
+          restore-keys: ios-jit-out-v1-${{ hashFiles('ios-jit/*', 'upstream-base.txt', '.github/actions/materialize/**') }}-
 
       - name: Build NodeMobile (arm64 device, JIT)
         id: build
@@ -106,7 +106,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: out
-          key: ${{ env.CACHE_KEY_BASE }}-${{ github.run_id }}
+          key: ios-jit-out-v1-${{ hashFiles('ios-jit/*', 'upstream-base.txt', '.github/actions/materialize/**') }}-${{ github.run_id }}
 
       - name: Package xcframework
         if: steps.build.outputs.result == 'done'
