@@ -122,8 +122,58 @@ else
   declare -a outputs_arm64=("${outputs_common[@]}" "${outputs_full_only[@]}" "${outputs_arm64_only[@]}")
 fi
 
+# --- Chunked build (DsPlayer ios-jit CI) -----------------------------------
+# A cold JIT build (TurboFan + Maglev + native wasm) needs far more than one
+# 120-minute GitHub Actions job: run 2 of ios-jit.yml was still inside
+# v8_base_without_compiler when the job timed out. With DS_BUILD_RESUME set and
+# a previously cached out/ present, the script keeps the object files, ages every
+# input below them so make treats the restored targets as up to date, and stops
+# make after DS_BUILD_BUDGET seconds (exit 75 = partial, cache and continue).
+
+# make's staleness test is "prerequisite NEWER than target", so re-materialized
+# sources and configure's regenerated files must not outdate the cached objects.
+# Objects and archives keep their real mtimes; everything else is back-dated.
+age_inputs_below_cached_objects() {
+  find . -path ./out -prune -o -type f -exec touch -t 202001010000 {} +
+  find out -type f ! -name '*.o' ! -name '*.a' -exec touch -t 202001010000 {} +
+}
+
+# Runs a command under a wall-clock budget. Exit 75 when the budget ran out
+# (make was signalled; it deletes the targets whose recipes it interrupted),
+# otherwise the command's own status.
+ds_timed() {
+  local budget="${DS_BUILD_BUDGET:-}"
+  [ -n "$budget" ] || { "$@"; return; }
+  local marker="${TMPDIR:-/tmp}/ds-build-budget.$$"
+  "$@" &
+  local pid=$!
+  ( sleep "$budget"; touch "$marker"; kill -TERM "$pid" 2>/dev/null ) &
+  local alarm=$!
+  local rc=0
+  wait "$pid" || rc=$?
+  kill "$alarm" 2>/dev/null
+  wait "$alarm" 2>/dev/null
+  if [ -e "$marker" ]; then
+    rm -f "$marker"
+    echo "DS_BUILD_BUDGET (${budget}s) reached: stopping make, partial objects are kept"
+    # make has already waited for its children; this only guards stragglers
+    # from writing into an object after the cache snapshot starts.
+    local i
+    for i in 1 2 3 4 5 6; do
+      pgrep -x clang >/dev/null 2>&1 || break
+      sleep 10
+    done
+    return 75
+  fi
+  return "$rc"
+}
+
 build_for_arm64_device() {
-  make clean
+  if [ -n "${DS_BUILD_RESUME:-}" ] && [ -d "$LIBRARY_PATH/obj.target" ]; then
+    echo "DS_BUILD_RESUME: keeping out/ and continuing the previous partial build"
+  else
+    make clean
+  fi
   GYP_DEFINES="target_arch=arm64 host_os=mac target_os=ios $V8_NO_TURBOFAN_GYP_DEFINES $ICU_PROFILE_GYP_DEFINES"
   export GYP_DEFINES
   ./configure \
@@ -138,7 +188,16 @@ build_for_arm64_device() {
     $V8_DISABLE_MAGLEV \
     --without-node-code-cache \
     --without-node-snapshot
-  make -j$(getconf _NPROCESSORS_ONLN)
+  if [ -n "${DS_BUILD_RESUME:-}" ] && [ -d "$LIBRARY_PATH/obj.target" ]; then
+    age_inputs_below_cached_objects
+  fi
+  local rc=0
+  ds_timed make -j$(getconf _NPROCESSORS_ONLN) || rc=$?
+  if [ "$rc" -eq 75 ]; then
+    exit 75
+  elif [ "$rc" -ne 0 ]; then
+    exit "$rc"
+  fi
   # With v8_enable_turbofan=0 nothing depends on the stub v8_compiler target
   # (executables link the mksnapshot source set), but the framework must link
   # the stub for v8_base's unguarded compiler::NewCompilationJob reference.

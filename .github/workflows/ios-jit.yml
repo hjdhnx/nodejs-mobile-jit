@@ -20,6 +20,20 @@ on:
 permissions:
   contents: write
 
+# One build at a time: each run resumes from the cache the previous one saved.
+concurrency:
+  group: ios-jit
+  cancel-in-progress: false
+
+# A cold JIT build does not fit one 120-minute job (run 2 was still inside
+# v8_base_without_compiler at the timeout), so the build is chunked: every run
+# restores out/ from the Actions cache, compiles for DS_BUILD_BUDGET seconds,
+# and saves the partial objects back. Re-dispatch after each partial run until
+# the Build step reports result=done; only then is the framework packaged.
+env:
+  DS_BUILD_BUDGET: "5400"
+  CACHE_KEY_BASE: ios-jit-out-v1-${{ hashFiles('ios-jit/*', 'upstream-base.txt', '.github/actions/materialize/**') }}
+
 jobs:
   build-ios-jit:
     runs-on: macos-26
@@ -62,15 +76,40 @@ jobs:
           chmod +x tools/ios_framework_prepare.sh
           grep -n 'V8_LITE_MODE=\|V8_NO_TURBOFAN\|V8_DISABLE_MAGLEV\|--v8-options' tools/ios_framework_prepare.sh
 
+      - name: Restore partial build cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: out
+          key: ${{ env.CACHE_KEY_BASE }}-${{ github.run_id }}
+          restore-keys: ${{ env.CACHE_KEY_BASE }}-
+
       - name: Build NodeMobile (arm64 device, JIT)
+        id: build
+        env:
+          DS_BUILD_RESUME: "1"
         run: |
-          set -euo pipefail
+          set -uo pipefail
           python3.12 -m venv .
           source bin/activate
           python3.12 -m pip install -q setuptools
-          ./tools/ios_framework_prepare.sh arm64
+          rc=0
+          ./tools/ios_framework_prepare.sh arm64 || rc=$?
+          case "$rc" in
+            0) echo "result=done" >> "$GITHUB_OUTPUT" ;;
+            75) echo "result=partial" >> "$GITHUB_OUTPUT" ;;
+            *) echo "build failed with rc=$rc"; exit "$rc" ;;
+          esac
+
+      - name: Save partial build cache
+        if: always() && steps.build.outputs.result == 'partial'
+        uses: actions/cache/save@v4
+        with:
+          path: out
+          key: ${{ env.CACHE_KEY_BASE }}-${{ github.run_id }}
 
       - name: Package xcframework
+        if: steps.build.outputs.result == 'done'
         run: |
           set -euo pipefail
           FW=out_ios_arm64/iphoneos-arm64/Release-iphoneos/NodeMobile.framework
@@ -88,6 +127,7 @@ jobs:
           ls -lh nodejs-mobile-ios-24.22.1-0-jit.zip
 
       - name: Upload artifact
+        if: steps.build.outputs.result == 'done'
         uses: actions/upload-artifact@v4
         with:
           name: nodejs-mobile-ios-jit
@@ -97,7 +137,7 @@ jobs:
           retention-days: 90
 
       - name: Publish release
-        if: github.ref == 'refs/heads/ios-jit'
+        if: github.ref == 'refs/heads/ios-jit' && steps.build.outputs.result == 'done'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
