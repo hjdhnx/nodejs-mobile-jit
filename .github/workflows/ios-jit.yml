@@ -16,6 +16,11 @@ on:
   push:
     branches: [ios-jit]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner label (arm64 pool is capacity-constrained; macos-15 = Intel, same cross-compiled arm64 output)"
+        type: string
+        default: macos-26
 
 permissions:
   contents: write
@@ -35,7 +40,7 @@ env:
 
 jobs:
   build-ios-jit:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 120
     env:
       NODEJS_MOBILE_FLAVOR: full
@@ -79,10 +84,12 @@ jobs:
         id: cache
         uses: actions/cache/restore@v4
         # hashFiles is only valid in step properties, not in workflow/job env.
+        # runner.arch in the key: objects compiled on Intel and arm64 images
+        # come from different Xcode/SDK versions and must never be mixed.
         with:
           path: out
-          key: ios-jit-out-v1-${{ hashFiles('ios-jit/*', 'upstream-base.txt', '.github/actions/materialize/**') }}-${{ github.run_id }}
-          restore-keys: ios-jit-out-v1-${{ hashFiles('ios-jit/*', 'upstream-base.txt', '.github/actions/materialize/**') }}-
+          key: ios-jit-out-v1-${{ runner.arch }}-${{ hashFiles('ios-jit/*', 'upstream-base.txt', '.github/actions/materialize/**') }}-${{ github.run_id }}
+          restore-keys: ios-jit-out-v1-${{ runner.arch }}-${{ hashFiles('ios-jit/*', 'upstream-base.txt', '.github/actions/materialize/**') }}-
 
       - name: Build NodeMobile (arm64 device, JIT)
         id: build
@@ -90,9 +97,12 @@ jobs:
           DS_BUILD_RESUME: "1"
         run: |
           set -uo pipefail
-          python3.12 -m venv .
+          # Intel images may not expose a python3.12 alias.
+          PY="$(command -v python3.12 || command -v python3)"
+          "$PY" --version
+          "$PY" -m venv .
           source bin/activate
-          python3.12 -m pip install -q setuptools
+          python -m pip install -q setuptools
           rc=0
           ./tools/ios_framework_prepare.sh arm64 || rc=$?
           case "$rc" in
@@ -106,7 +116,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: out
-          key: ios-jit-out-v1-${{ hashFiles('ios-jit/*', 'upstream-base.txt', '.github/actions/materialize/**') }}-${{ github.run_id }}
+          key: ios-jit-out-v1-${{ runner.arch }}-${{ hashFiles('ios-jit/*', 'upstream-base.txt', '.github/actions/materialize/**') }}-${{ github.run_id }}
 
       - name: Package xcframework
         if: steps.build.outputs.result == 'done'
