@@ -150,6 +150,7 @@ jobs:
         if: github.ref == 'refs/heads/ios-jit' && steps.build.outputs.result == 'done'
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           TAG="v24.22.1-0-ios-jit"
