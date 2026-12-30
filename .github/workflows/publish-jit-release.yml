@@ -1,0 +1,42 @@
+name: Publish iOS JIT release from artifact
+
+# Run #49 built and packaged the JIT NodeMobile but its publish step failed
+# (gh could not detect the repo after materialize rewrote the workspace).
+# This one-shot workflow reuses that run's artifact instead of recompiling.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Run id that produced the nodejs-mobile-ios-jit artifact"
+        type: string
+        default: "52732294389"
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: nodejs-mobile-ios-jit
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify checksum
+        run: |
+          ls -lh
+          sha256sum -c nodejs-mobile-ios-24.22.1-0-jit.zip.sha256
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release upload v24.22.1-0-ios-jit \
+            nodejs-mobile-ios-24.22.1-0-jit.zip \
+            nodejs-mobile-ios-24.22.1-0-jit.zip.sha256 \
+            --clobber
+          gh release view v24.22.1-0-ios-jit
