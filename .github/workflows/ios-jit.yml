@@ -30,18 +30,18 @@ concurrency:
   group: ios-jit
   cancel-in-progress: false
 
-# A cold JIT build does not fit one 120-minute job (run 2 was still inside
-# v8_base_without_compiler at the timeout), so the build is chunked: every run
+# A cold JIT build does not fit one job (run 2 was still inside
+# v8_base_without_compiler at the old 120-minute timeout), so the build is chunked: every run
 # restores out/ from the Actions cache, compiles for DS_BUILD_BUDGET seconds,
 # and saves the partial objects back. Re-dispatch after each partial run until
 # the Build step reports result=done; only then is the framework packaged.
 env:
-  DS_BUILD_BUDGET: "5400"
+  DS_BUILD_BUDGET: "10800"
 
 jobs:
   build-ios-jit:
     runs-on: ${{ inputs.runner || 'macos-26' }}
-    timeout-minutes: 120
+    timeout-minutes: 240
     env:
       NODEJS_MOBILE_FLAVOR: full
     steps:
