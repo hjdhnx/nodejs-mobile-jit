@@ -1,40 +1,176 @@
+diff --git a/deps/v8/src/base/build_config.h b/deps/v8/src/base/build_config.h
+index 207f46b..cc4fca2 100644
+--- a/deps/v8/src/base/build_config.h
++++ b/deps/v8/src/base/build_config.h
+@@ -27,8 +27,14 @@
+ #endif
+ #endif
+ 
+-// pthread_jit_write_protect is only available on arm64 Mac.
+-#if defined(V8_HOST_ARCH_ARM64) && defined(V8_OS_MACOS)
++// pthread_jit_write_protect is only available on arm64 Mac. On iOS devices
++// the same write-protect machinery is reused, but the flip primitive is
++// mprotect() over the registered code ranges (see platform-darwin.cc):
++// MAP_JIT needs the dynamic-codesigning entitlement (banned on
++// iOS 15+/A12+), while a CS_DEBUGGED process may mprotect anonymous
++// memory between RW and RX.
++#if defined(V8_HOST_ARCH_ARM64) && \
++    (defined(V8_OS_MACOS) || defined(V8_OS_IOS))
+ #define V8_HAS_PTHREAD_JIT_WRITE_PROTECT 1
+ #else
+ #define V8_HAS_PTHREAD_JIT_WRITE_PROTECT 0
+diff --git a/deps/v8/src/base/page-allocator.cc b/deps/v8/src/base/page-allocator.cc
+index 8a0ee3c..e0ebc49 100644
+--- a/deps/v8/src/base/page-allocator.cc
++++ b/deps/v8/src/base/page-allocator.cc
+@@ -44,7 +44,8 @@ void* PageAllocator::GetRandomMmapAddr() {
+ 
+ void* PageAllocator::AllocatePages(void* hint, size_t size, size_t alignment,
+                                    PageAllocator::Permission access) {
+-#if !V8_HAS_PTHREAD_JIT_WRITE_PROTECT && !V8_HAS_BECORE_JIT_WRITE_PROTECT
++#if !V8_HAS_PTHREAD_JIT_WRITE_PROTECT && !V8_HAS_BECORE_JIT_WRITE_PROTECT && \
++    !defined(V8_OS_IOS)
+   // kNoAccessWillJitLater is only used on Apple Silicon. Map it to regular
+   // kNoAccess on other platforms, so code doesn't have to handle both enum
+   // values.
+diff --git a/deps/v8/src/base/platform/platform-darwin.cc b/deps/v8/src/base/platform/platform-darwin.cc
+index dd5612e..e2237b2 100644
+--- a/deps/v8/src/base/platform/platform-darwin.cc
++++ b/deps/v8/src/base/platform/platform-darwin.cc
+@@ -235,6 +235,57 @@ V8_BASE_EXPORT void SetJitWriteProtected(int enable) {
+ 
+ #pragma clang diagnostic pop
+ #endif
++#if V8_HAS_PTHREAD_JIT_WRITE_PROTECT && defined(V8_OS_IOS)
++// iOS has no pthread_jit_write_protect_np and MAP_JIT requires the
++// dynamic-codesigning entitlement (banned on iOS 15+/A12+). A process
++// with CS_DEBUGGED (debugger attached, e.g. TrollStore "Open with JIT")
++// may instead mprotect plain anonymous memory between RW and RX, but
++// never RWX (APRR enforces W^X). So flip each registered code range
++// process-wide. Nesting is handled by RwxMemoryWriteScope, which calls
++// this only at the outermost level per thread; the embedder must avoid
++// concurrent JS execution while a flip happens (DsPlayer launches Node
++// with --single-threaded in JIT mode).
++namespace {
++struct JitRange {
++  void* base;
++  size_t size;
++};
++constexpr int kMaxJitRanges = 256;
++JitRange g_jit_ranges[kMaxJitRanges];
++int g_jit_range_count = 0;
++pthread_mutex_t g_jit_ranges_mutex = PTHREAD_MUTEX_INITIALIZER;
++}  // namespace
++V8_BASE_EXPORT void RegisterJitRange(void* base, size_t size) {
++  if (base == nullptr || size == 0) return;
++  pthread_mutex_lock(&g_jit_ranges_mutex);
++  for (int i = 0; i < g_jit_range_count; i++) {
++    if (g_jit_ranges[i].base == base) {
++      g_jit_ranges[i].size = size;
++      pthread_mutex_unlock(&g_jit_ranges_mutex);
++      return;
++    }
++  }
++  if (g_jit_range_count < kMaxJitRanges) {
++    g_jit_ranges[g_jit_range_count].base = base;
++    g_jit_ranges[g_jit_range_count].size = size;
++    g_jit_range_count++;
++  }
++  pthread_mutex_unlock(&g_jit_ranges_mutex);
++}
++V8_BASE_EXPORT void SetJitWriteProtected(int enable) {
++  int prot = enable ? (PROT_READ | PROT_EXEC) : (PROT_READ | PROT_WRITE);
++  pthread_mutex_lock(&g_jit_ranges_mutex);
++  for (int i = 0; i < g_jit_range_count; i++) {
++    // Best-effort: a range can be unmapped during teardown while still
++    // listed; drop it instead of aborting.
++    if (mprotect(g_jit_ranges[i].base, g_jit_ranges[i].size, prot) != 0) {
++      g_jit_ranges[i] = g_jit_ranges[--g_jit_range_count];
++      i--;
++    }
++  }
++  pthread_mutex_unlock(&g_jit_ranges_mutex);
++}
++#endif
+ 
+ }  // namespace base
+ }  // namespace v8
+diff --git a/deps/v8/src/base/platform/platform-posix.cc b/deps/v8/src/base/platform/platform-posix.cc
+index 5c93b3a..c9d7cde 100644
 --- a/deps/v8/src/base/platform/platform-posix.cc
 +++ b/deps/v8/src/base/platform/platform-posix.cc
-@@ -212,8 +212,18 @@
- int GetProtectionFromMemoryPermission(OS::MemoryPermission access) {
-   switch (access) {
-     case OS::MemoryPermission::kNoAccess:
-+#if V8_OS_IOS
-+    // iOS XNU rejects a MAP_JIT mapping that is not RWX (KERN_PROTECTION_FAILURE
-+    // in vm_map_enter: "JIT requires RWX"). And a MAP_JIT mapping's permissions
-+    // cannot be changed later on iOS. So reserve JIT-capable regions as RWX
-+    // from the start; the JIT region is never written while executing because
-+    // V8 only emits code before handing it to the engine.
-+    case OS::MemoryPermission::kNoAccessWillJitLater:
-+      return PROT_READ | PROT_WRITE | PROT_EXEC;
-+#else
-     case OS::MemoryPermission::kNoAccessWillJitLater:
-       return PROT_NONE;
-+#endif
-     case OS::MemoryPermission::kRead:
-       return PROT_READ;
+@@ -160,7 +160,7 @@ int GetFlagsForMemoryPermission(OS::MemoryPermission access,
+     flags |= MAP_LAZY;
+ #endif  // V8_OS_QNX
+   }
+-#if V8_OS_DARWIN
++#if V8_OS_DARWIN && !defined(V8_OS_IOS)
+   // MAP_JIT is required to obtain writable and executable pages when the
+   // hardened runtime/memory protection is enabled, which is optional (via code
+   // signing) on Intel-based Macs but mandatory on Apple silicon ones. See also
+@@ -219,7 +219,14 @@ int GetProtectionFromMemoryPermission(OS::MemoryPermission access) {
      case OS::MemoryPermission::kReadWrite:
---- a/deps/v8/src/heap/memory-allocator.cc
-+++ b/deps/v8/src/heap/memory-allocator.cc
-@@ -253,9 +253,13 @@
-     DCHECK_EQ(0, chunk->area_end() % static_cast<Address>(page_size));
-     DCHECK_EQ(chunk->ChunkAddress() + chunk->size(), chunk->area_end());
- 
-+#if V8_OS_IOS
-+    if (!isolate_->jitless()) {
+       return PROT_READ | PROT_WRITE;
+     case OS::MemoryPermission::kReadWriteExecute:
++#if defined(V8_OS_IOS)
++      // iOS enforces W^X: RWX is rejected/downgraded even for a
++      // CS_DEBUGGED process. Commit RW; SetJitWriteProtected flips the
++      // registered code ranges to RX when writing scopes close.
++      return PROT_READ | PROT_WRITE;
 +#else
-     if ((V8_HEAP_USE_PTHREAD_JIT_WRITE_PROTECT ||
-          V8_HEAP_USE_BECORE_JIT_WRITE_PROTECT) &&
-         !isolate_->jitless()) {
+       return PROT_READ | PROT_WRITE | PROT_EXEC;
 +#endif
-       DCHECK(isolate_->RequiresCodeRange());
-       DiscardSealedMemoryScope discard_scope("Partially free memory.");
-       reservation->DiscardSystemPages(chunk->area_end(), page_size);
+     case OS::MemoryPermission::kReadExecute:
+       return PROT_READ | PROT_EXEC;
+   }
+diff --git a/deps/v8/src/base/platform/platform.h b/deps/v8/src/base/platform/platform.h
+index 76a543b..72befca 100644
+--- a/deps/v8/src/base/platform/platform.h
++++ b/deps/v8/src/base/platform/platform.h
+@@ -703,6 +703,11 @@ class V8_BASE_EXPORT Stack {
+ 
+ #if V8_HAS_PTHREAD_JIT_WRITE_PROTECT
+ V8_BASE_EXPORT void SetJitWriteProtected(int enable);
++#if defined(V8_OS_IOS)
++// Register a code range whose pages SetJitWriteProtected flips between
++// RW (writing) and RX (executing) via mprotect on iOS.
++V8_BASE_EXPORT void RegisterJitRange(void* base, size_t size);
++#endif
+ #endif
+ 
+ }  // namespace v8::base
+diff --git a/deps/v8/src/heap/code-range.cc b/deps/v8/src/heap/code-range.cc
+index 8109348..b91222f 100644
+--- a/deps/v8/src/heap/code-range.cc
++++ b/deps/v8/src/heap/code-range.cc
+@@ -17,6 +17,7 @@
+ #include "src/flags/flags.h"
+ #include "src/heap/heap-inl.h"
+ #include "src/utils/allocation.h"
++#include "src/base/platform/platform.h"
+ #if defined(V8_OS_WIN64)
+ #include "src/diagnostics/unwinding-info-win64.h"
+ #endif  // V8_OS_WIN64
+@@ -255,6 +256,17 @@ bool CodeRange::InitReservation(v8::PageAllocator* page_allocator,
+   }
+ #endif  // !defined(V8_OS_WIN)
+ 
++#if defined(V8_OS_IOS)
++  if (!v8_flags.jitless) {
++    // Register the allocatable code region for the mprotect W^X flip.
++    // Committed code pages start RW; write scopes flip the range to RX
++    // on close. Wasm code is allocated from this same range (see
++    // wasm-code-manager.cc), so one registration covers both.
++    ::v8::base::RegisterJitRange(
++        reinterpret_cast<void*>(page_allocator_->begin()),
++        page_allocator_->size());
++  }
++#endif
+   return true;
+ }
+ 
+diff --git a/deps/v8/src/wasm/wasm-code-manager.cc b/deps/v8/src/wasm/wasm-code-manager.cc
+index 489a30d..f91ad8d 100644
 --- a/deps/v8/src/wasm/wasm-code-manager.cc
 +++ b/deps/v8/src/wasm/wasm-code-manager.cc
 @@ -59,6 +59,11 @@
@@ -49,16 +185,16 @@
  #define TRACE_HEAP(...)                                       \
    do {                                                        \
      if (v8_flags.trace_wasm_native_heap) PrintF(__VA_ARGS__); \
-@@ -2119,11 +2124,43 @@
+@@ -2119,11 +2124,37 @@ NativeModule::~NativeModule() {
    FreeCodePointerTableHandles();
  }
  
 +namespace {
 +v8::PageAllocator* GetPageAllocator() {
 +#if defined(V8_OS_IOS)
-+  // On iOS, MAP_JIT can only be used once per process, and the CodeRange
-+  // already uses it. Therefore, Wasm code must be allocated from the
-+  // CodeRange's page allocator instead of the platform page allocator.
++  // Wasm code must live inside the registered JS CodeRange so the
++  // mprotect W^X flip covers it; a separate platform allocation would
++  // stay RW and fault on execute.
 +  if (internal::IsolateGroup* isolate_group =
 +          internal::IsolateGroup::current()) {
 +    if (internal::CodeRange* code_range = isolate_group->GetCodeRange()) {
@@ -68,9 +204,6 @@
 +      }
 +    }
 +  }
-+  // On iOS, the CodeRange must be initialized and provide a valid page
-+  // allocator. Falling through to GetPlatformPageAllocator() would fail
-+  // because MAP_JIT can only be called once per process.
 +  UNREACHABLE();
 +#else
 +  return GetPlatformPageAllocator();
@@ -82,19 +215,15 @@
      : max_committed_code_space_(v8_flags.wasm_max_committed_code_mb * MB),
        critical_committed_code_space_(max_committed_code_space_ / 2),
 +#if defined(V8_OS_IOS)
-+      // On iOS, the CodeRange is not yet initialized when WasmCodeManager is
-+      // constructed, so we cannot query it for a hint address.
-+      next_code_space_hint_(kNullAddress)
++      next_code_space_hint_(kNullAddress) {
 +#else
        next_code_space_hint_(reinterpret_cast<Address>(
--          GetPlatformPageAllocator()->GetRandomMmapAddr())) {
-+          GetPlatformPageAllocator()->GetRandomMmapAddr()))
-+#endif  // V8_OS_IOS
-+{
+           GetPlatformPageAllocator()->GetRandomMmapAddr())) {
++#endif
    // Check that --wasm-max-code-space-size-mb is not set bigger than the default
    // value. Otherwise we run into DCHECKs or other crashes later.
    CHECK_GE(kDefaultMaxWasmCodeSpaceSizeMb,
-@@ -2168,7 +2205,7 @@
+@@ -2168,7 +2199,7 @@ void WasmCodeManager::Commit(base::AddressRegion region) {
  
    TRACE_HEAP("Setting rwx permissions for 0x%" PRIxPTR ":0x%" PRIxPTR "\n",
               region.begin(), region.end());
@@ -103,7 +232,7 @@
        reinterpret_cast<void*>(region.begin()), region.size(),
        PageAllocator::kReadWriteExecute);
  
-@@ -2182,7 +2219,7 @@
+@@ -2182,7 +2213,7 @@ void WasmCodeManager::Commit(base::AddressRegion region) {
  }
  
  void WasmCodeManager::Decommit(base::AddressRegion region) {
@@ -112,29 +241,23 @@
    DCHECK(IsAligned(region.begin(), allocator->CommitPageSize()));
    DCHECK(IsAligned(region.size(), allocator->CommitPageSize()));
    [[maybe_unused]] size_t old_committed =
-@@ -2190,6 +2227,13 @@
+@@ -2190,8 +2221,15 @@ void WasmCodeManager::Decommit(base::AddressRegion region) {
    DCHECK_LE(region.size(), old_committed);
    TRACE_HEAP("Decommitting system pages 0x%" PRIxPTR ":0x%" PRIxPTR "\n",
               region.begin(), region.end());
 +#if defined(V8_OS_IOS)
-+  // iOS devices do not support toggling the page permissions after a MAP_JIT
-+  // call. Use DiscardSystemPages instead, which uses madvise() to release
-+  // physical memory without changing page permissions.
++  // Permissions are owned by the W^X flip; just release physical pages.
 +  allocator->DiscardSystemPages(reinterpret_cast<void*>(region.begin()),
 +                                region.size());
++  if (false) {
 +#else
    if (V8_UNLIKELY(!allocator->DecommitPages(
            reinterpret_cast<void*>(region.begin()), region.size()))) {
++#endif
      // Decommit can fail in near-OOM situations.
-@@ -2198,6 +2242,7 @@
-     V8::FatalProcessOutOfMemory(nullptr, "Decommit Wasm code space",
-                                 oom_detail.PrintToArray().data());
-   }
-+#endif  // V8_OS_IOS
- }
- 
- void WasmCodeManager::AssignRange(base::AddressRegion region,
-@@ -2208,7 +2253,7 @@
+     auto oom_detail = base::FormattedString{} << "region size: "
+                                               << region.size();
+@@ -2208,7 +2246,7 @@ void WasmCodeManager::AssignRange(base::AddressRegion region,
  }
  
  VirtualMemory WasmCodeManager::TryAllocate(size_t size) {
@@ -143,7 +266,7 @@
    DCHECK_GT(size, 0);
    size_t allocate_page_size = page_allocator->AllocatePageSize();
    size = RoundUp(size, allocate_page_size);
-@@ -2257,7 +2302,7 @@
+@@ -2257,7 +2295,7 @@ VirtualMemory WasmCodeManager::TryAllocate(size_t size) {
      UNREACHABLE();
  #endif
    } else {
@@ -152,35 +275,3 @@
                           PageAllocator::kReadWriteExecute));
    }
    page_allocator->DiscardSystemPages(reinterpret_cast<void*>(mem.address()),
---- a/deps/v8/src/heap/code-range.cc
-+++ b/deps/v8/src/heap/code-range.cc
-@@ -428,7 +428,11 @@
-   }
- 
-   if (V8_HEAP_USE_PTHREAD_JIT_WRITE_PROTECT ||
--      V8_HEAP_USE_BECORE_JIT_WRITE_PROTECT || ThreadIsolation::Enabled()) {
-+      V8_HEAP_USE_BECORE_JIT_WRITE_PROTECT || ThreadIsolation::Enabled()
-+#if defined(V8_OS_IOS)
-+      || true
-+#endif
-+      ) {
-     // iOS code pages are already RWX and don't need to be modified.
- #if !defined(V8_TARGET_OS_IOS)
-     if (!page_allocator()->RecommitPages(embedded_blob_code_copy, code_size,
---- a/deps/v8/src/base/page-allocator.cc
-+++ b/deps/v8/src/base/page-allocator.cc
-@@ -44,10 +44,13 @@
- 
- void* PageAllocator::AllocatePages(void* hint, size_t size, size_t alignment,
-                                    PageAllocator::Permission access) {
--#if !V8_HAS_PTHREAD_JIT_WRITE_PROTECT && !V8_HAS_BECORE_JIT_WRITE_PROTECT
-+#if !V8_HAS_PTHREAD_JIT_WRITE_PROTECT && !V8_HAS_BECORE_JIT_WRITE_PROTECT && \
-+    !V8_OS_IOS
-   // kNoAccessWillJitLater is only used on Apple Silicon. Map it to regular
-   // kNoAccess on other platforms, so code doesn't have to handle both enum
-   // values.
-+  // On iOS the process may still be granted JIT at runtime (CS_DEBUGGED), and
-+  // the MAP_JIT flag must reach mmap(), so keep the permission as-is there.
-   if (access == PageAllocator::kNoAccessWillJitLater) {
-     access = PageAllocator::kNoAccess;
-   }
