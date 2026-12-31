@@ -88,10 +88,10 @@ jobs:
         # come from different Xcode/SDK versions and must never be mixed.
         with:
           path: out
-          key: ios-jit-out-v1-${{ runner.arch }}-${{ hashFiles('upstream-base.txt', '.github/actions/materialize/**') }}-${{ github.run_id }}
+          key: ios-jit-out-v2-${{ runner.arch }}-${{ hashFiles('upstream-base.txt', '.github/actions/materialize/**') }}-${{ github.run_id }}
           restore-keys: |
-            ios-jit-out-v1-${{ runner.arch }}-${{ hashFiles('upstream-base.txt', '.github/actions/materialize/**') }}-
-            ios-jit-out-v1-${{ runner.arch }}-
+            ios-jit-out-v2-${{ runner.arch }}-${{ hashFiles('upstream-base.txt', '.github/actions/materialize/**') }}-
+            ios-jit-out-v2-${{ runner.arch }}-
 
       - name: Build NodeMobile (arm64 device, JIT)
         id: build
@@ -118,7 +118,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: out
-          key: ios-jit-out-v1-${{ runner.arch }}-${{ hashFiles('upstream-base.txt', '.github/actions/materialize/**') }}-${{ github.run_id }}
+          key: ios-jit-out-v2-${{ runner.arch }}-${{ hashFiles('upstream-base.txt', '.github/actions/materialize/**') }}-${{ github.run_id }}
 
       - name: Package xcframework
         if: steps.build.outputs.result == 'done'
