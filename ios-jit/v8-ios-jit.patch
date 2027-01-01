@@ -37,7 +37,7 @@ diff --git a/deps/v8/src/base/platform/platform-darwin.cc b/deps/v8/src/base/pla
 index dd5612e..e2237b2 100644
 --- a/deps/v8/src/base/platform/platform-darwin.cc
 +++ b/deps/v8/src/base/platform/platform-darwin.cc
-@@ -235,6 +235,94 @@ V8_BASE_EXPORT void SetJitWriteProtected(int enable) {
+@@ -235,6 +235,156 @@ V8_BASE_EXPORT void SetJitWriteProtected(int enable) {
  
  #pragma clang diagnostic pop
  #endif
@@ -78,23 +78,37 @@ index dd5612e..e2237b2 100644
 +  }
 +  pthread_mutex_unlock(&g_jit_ranges_mutex);
 +}
-+// v3: flip only committed subregions. v2 flipped the whole reservation
-+// (including PROT_NONE uncommitted pages and red zones) and silently
-+// dropped the range on the first mprotect failure, leaving code pages
-+// RW so first JIT execution faulted. Enumerate vm regions, skip
-+// no-access regions, never drop a range on failure (log and retry on
-+// the next flip), and invalidate icache after flipping to RX.
++// v4: fast path is ONE mprotect over the whole registered range
++// (v2 did this and Node reached supervisor-ready on device; its
++// failure was silently dropping the range when that mprotect
++// failed, plus flipping the writable reserved area, now excluded
++// at registration). v3 enumerated vm regions and mprotected every
++// committed subregion on EVERY write-scope flip; Node startup
++// enters write scopes thousands of times, and device logs show
++// jit3 dying inside node_start before supervisor script load with
++// no signal -- consistent with flip cost making startup hang.
++// So: whole-range flip first; only if it fails, fall back to
++// enumerating committed subregions, cache that clip list, and
++// refresh it periodically (new commits) or on failure. Never
++// drop a range. Flip mode/count/failures log to stderr.
 +extern "C" void sys_icache_invalidate(void*, size_t);
-+V8_BASE_EXPORT void SetJitWriteProtected(int enable) {
-+  const int prot = enable ? (PROT_READ | PROT_EXEC)
-+                          : (PROT_READ | PROT_WRITE);
-+  pthread_mutex_lock(&g_jit_ranges_mutex);
++namespace {
++struct JitClip { void* base; size_t size; };
++constexpr int kMaxJitClips = 1024;
++JitClip g_jit_clips[kMaxJitClips];
++int g_jit_clip_count = 0;
++bool g_jit_clips_valid = false;
++bool g_jit_use_fallback = false;
++long g_jit_flip_count = 0;
++int g_jit_flips_since_refresh = 0;
++void RefreshJitClipsLocked() {
++  g_jit_clip_count = 0;
 +  for (int i = 0; i < g_jit_range_count; i++) {
 +    const vm_address_t range_begin =
 +        reinterpret_cast<vm_address_t>(g_jit_ranges[i].base);
 +    const vm_address_t range_end = range_begin + g_jit_ranges[i].size;
 +    vm_address_t addr = range_begin;
-+    while (addr < range_end) {
++    while (addr < range_end && g_jit_clip_count < kMaxJitClips) {
 +      vm_region_basic_info_data_64_t info;
 +      vm_size_t region_size = 0;
 +      mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
@@ -103,28 +117,76 @@ index dd5612e..e2237b2 100644
 +          mach_task_self(), &addr, &region_size, VM_REGION_BASIC_INFO_64,
 +          reinterpret_cast<vm_region_info_t>(&info), &info_count,
 +          &object_name);
++      if (object_name != MACH_PORT_NULL) {
++        mach_port_deallocate(mach_task_self(), object_name);
++      }
 +      if (rc != KERN_SUCCESS || region_size == 0) break;
 +      const vm_address_t clip_begin = addr > range_begin ? addr : range_begin;
 +      vm_address_t clip_end = addr + region_size;
 +      if (clip_end > range_end) clip_end = range_end;
-+      // Skip uncommitted (PROT_NONE) reservation and red-zone pages;
-+      // only committed code subregions get flipped.
 +      if (clip_end > clip_begin && info.protection != VM_PROT_NONE &&
 +          (info.max_protection & VM_PROT_EXECUTE) != 0) {
-+        void* clip_base = reinterpret_cast<void*>(clip_begin);
-+        const size_t clip_size = static_cast<size_t>(clip_end - clip_begin);
-+        if (mprotect(clip_base, clip_size, prot) != 0) {
-+          // Never silently drop the range: keep it registered, log,
-+          // and retry on the next flip.
-+          fprintf(stderr,
-+                  "[ds-jit] mprotect %p+%zu prot=%d failed errno=%d\n",
-+                  clip_base, clip_size, prot, errno);
-+        } else if (enable) {
-+          sys_icache_invalidate(clip_base, clip_size);
-+        }
++        g_jit_clips[g_jit_clip_count].base =
++            reinterpret_cast<void*>(clip_begin);
++        g_jit_clips[g_jit_clip_count].size =
++            static_cast<size_t>(clip_end - clip_begin);
++        g_jit_clip_count++;
 +      }
 +      addr += region_size;
 +    }
++  }
++  g_jit_clips_valid = true;
++  g_jit_flips_since_refresh = 0;
++  fprintf(stderr, "[ds-jit] fallback clips refreshed count=%d\n",
++          g_jit_clip_count);
++}
++}  // namespace
++V8_BASE_EXPORT void SetJitWriteProtected(int enable) {
++  const int prot = enable ? (PROT_READ | PROT_EXEC)
++                          : (PROT_READ | PROT_WRITE);
++  pthread_mutex_lock(&g_jit_ranges_mutex);
++  g_jit_flip_count++;
++  if (!g_jit_use_fallback) {
++    bool ok = true;
++    for (int i = 0; i < g_jit_range_count; i++) {
++      if (mprotect(g_jit_ranges[i].base, g_jit_ranges[i].size, prot) != 0) {
++        fprintf(stderr,
++                "[ds-jit] whole-range mprotect %p+%zu prot=%d failed "
++                "errno=%d flip=%ld, switching to clip fallback\n",
++                g_jit_ranges[i].base, g_jit_ranges[i].size, prot, errno,
++                g_jit_flip_count);
++        ok = false;
++        break;
++      }
++    }
++    if (ok) {
++      if (g_jit_flip_count == 1 || g_jit_flip_count % 1000 == 0) {
++        fprintf(stderr, "[ds-jit] flip=%ld enable=%d mode=whole ranges=%d\n",
++                g_jit_flip_count, enable, g_jit_range_count);
++      }
++      pthread_mutex_unlock(&g_jit_ranges_mutex);
++      return;
++    }
++    g_jit_use_fallback = true;
++    g_jit_clips_valid = false;
++  }
++  if (!g_jit_clips_valid || g_jit_flips_since_refresh >= 128) {
++    RefreshJitClipsLocked();
++  }
++  g_jit_flips_since_refresh++;
++  for (int i = 0; i < g_jit_clip_count; i++) {
++    if (mprotect(g_jit_clips[i].base, g_jit_clips[i].size, prot) != 0) {
++      fprintf(stderr,
++              "[ds-jit] clip mprotect %p+%zu prot=%d failed errno=%d "
++              "flip=%ld\n",
++              g_jit_clips[i].base, g_jit_clips[i].size, prot, errno,
++              g_jit_flip_count);
++      g_jit_clips_valid = false;
++    }
++  }
++  if (g_jit_flip_count == 1 || g_jit_flip_count % 1000 == 0) {
++    fprintf(stderr, "[ds-jit] flip=%ld enable=%d mode=clips clips=%d\n",
++            g_jit_flip_count, enable, g_jit_clip_count);
 +  }
 +  pthread_mutex_unlock(&g_jit_ranges_mutex);
 +}
