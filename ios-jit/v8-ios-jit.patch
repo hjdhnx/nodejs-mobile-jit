@@ -37,7 +37,7 @@ diff --git a/deps/v8/src/base/platform/platform-darwin.cc b/deps/v8/src/base/pla
 index dd5612e..e2237b2 100644
 --- a/deps/v8/src/base/platform/platform-darwin.cc
 +++ b/deps/v8/src/base/platform/platform-darwin.cc
-@@ -235,6 +235,156 @@ V8_BASE_EXPORT void SetJitWriteProtected(int enable) {
+@@ -235,6 +235,176 @@ V8_BASE_EXPORT void SetJitWriteProtected(int enable) {
  
  #pragma clang diagnostic pop
  #endif
@@ -124,8 +124,28 @@ index dd5612e..e2237b2 100644
 +      const vm_address_t clip_begin = addr > range_begin ? addr : range_begin;
 +      vm_address_t clip_end = addr + region_size;
 +      if (clip_end > range_end) clip_end = range_end;
-+      if (clip_end > clip_begin && info.protection != VM_PROT_NONE &&
-+          (info.max_protection & VM_PROT_EXECUTE) != 0) {
++      if (clip_end > clip_begin && info.protection != VM_PROT_NONE) {
++        // v5: device SIGBUS (page-aligned fault, pc in app image,
++        // exec-probe of a plain RW mmap succeeding) points at code
++        // pages never becoming RX. The CodeRange reservation starts
++        // PROT_NONE (kNoAccessWillJitLater), so its committed pages
++        // can carry max_protection without EXECUTE; v3/v4 skipped
++        // such clips and left code RW, so the first JIT fetch
++        // faulted. Raise maximum protection to RWX (CS_DEBUGGED
++        // permits this; current protection still flips W^X) and
++        // keep the clip either way, logging the outcome.
++        if ((info.max_protection & VM_PROT_EXECUTE) == 0) {
++          kern_return_t prc = vm_protect(
++              mach_task_self(), clip_begin,
++              static_cast<vm_size_t>(clip_end - clip_begin), TRUE,
++              VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
++          fprintf(stderr,
++                  "[ds-jit] clip %p+%zu max_prot=%d lacks EXECUTE, "
++                  "vm_protect set-maximum rc=%d\n",
++                  reinterpret_cast<void*>(clip_begin),
++                  static_cast<size_t>(clip_end - clip_begin),
++                  info.max_protection, prc);
++        }
 +        g_jit_clips[g_jit_clip_count].base =
 +            reinterpret_cast<void*>(clip_begin);
 +        g_jit_clips[g_jit_clip_count].size =
