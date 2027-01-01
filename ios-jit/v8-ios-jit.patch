@@ -37,7 +37,7 @@ diff --git a/deps/v8/src/base/platform/platform-darwin.cc b/deps/v8/src/base/pla
 index dd5612e..e2237b2 100644
 --- a/deps/v8/src/base/platform/platform-darwin.cc
 +++ b/deps/v8/src/base/platform/platform-darwin.cc
-@@ -235,6 +235,57 @@ V8_BASE_EXPORT void SetJitWriteProtected(int enable) {
+@@ -235,6 +235,94 @@ V8_BASE_EXPORT void SetJitWriteProtected(int enable) {
  
  #pragma clang diagnostic pop
  #endif
@@ -78,15 +78,52 @@ index dd5612e..e2237b2 100644
 +  }
 +  pthread_mutex_unlock(&g_jit_ranges_mutex);
 +}
++// v3: flip only committed subregions. v2 flipped the whole reservation
++// (including PROT_NONE uncommitted pages and red zones) and silently
++// dropped the range on the first mprotect failure, leaving code pages
++// RW so first JIT execution faulted. Enumerate vm regions, skip
++// no-access regions, never drop a range on failure (log and retry on
++// the next flip), and invalidate icache after flipping to RX.
++extern "C" void sys_icache_invalidate(void*, size_t);
 +V8_BASE_EXPORT void SetJitWriteProtected(int enable) {
-+  int prot = enable ? (PROT_READ | PROT_EXEC) : (PROT_READ | PROT_WRITE);
++  const int prot = enable ? (PROT_READ | PROT_EXEC)
++                          : (PROT_READ | PROT_WRITE);
 +  pthread_mutex_lock(&g_jit_ranges_mutex);
 +  for (int i = 0; i < g_jit_range_count; i++) {
-+    // Best-effort: a range can be unmapped during teardown while still
-+    // listed; drop it instead of aborting.
-+    if (mprotect(g_jit_ranges[i].base, g_jit_ranges[i].size, prot) != 0) {
-+      g_jit_ranges[i] = g_jit_ranges[--g_jit_range_count];
-+      i--;
++    const vm_address_t range_begin =
++        reinterpret_cast<vm_address_t>(g_jit_ranges[i].base);
++    const vm_address_t range_end = range_begin + g_jit_ranges[i].size;
++    vm_address_t addr = range_begin;
++    while (addr < range_end) {
++      vm_region_basic_info_data_64_t info;
++      vm_size_t region_size = 0;
++      mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
++      mach_port_t object_name = MACH_PORT_NULL;
++      kern_return_t rc = vm_region_64(
++          mach_task_self(), &addr, &region_size, VM_REGION_BASIC_INFO_64,
++          reinterpret_cast<vm_region_info_t>(&info), &info_count,
++          &object_name);
++      if (rc != KERN_SUCCESS || region_size == 0) break;
++      const vm_address_t clip_begin = addr > range_begin ? addr : range_begin;
++      vm_address_t clip_end = addr + region_size;
++      if (clip_end > range_end) clip_end = range_end;
++      // Skip uncommitted (PROT_NONE) reservation and red-zone pages;
++      // only committed code subregions get flipped.
++      if (clip_end > clip_begin && info.protection != VM_PROT_NONE &&
++          (info.max_protection & VM_PROT_EXECUTE) != 0) {
++        void* clip_base = reinterpret_cast<void*>(clip_begin);
++        const size_t clip_size = static_cast<size_t>(clip_end - clip_begin);
++        if (mprotect(clip_base, clip_size, prot) != 0) {
++          // Never silently drop the range: keep it registered, log,
++          // and retry on the next flip.
++          fprintf(stderr,
++                  "[ds-jit] mprotect %p+%zu prot=%d failed errno=%d\n",
++                  clip_base, clip_size, prot, errno);
++        } else if (enable) {
++          sys_icache_invalidate(clip_base, clip_size);
++        }
++      }
++      addr += region_size;
 +    }
 +  }
 +  pthread_mutex_unlock(&g_jit_ranges_mutex);
@@ -151,7 +188,7 @@ index 8109348..b91222f 100644
  #if defined(V8_OS_WIN64)
  #include "src/diagnostics/unwinding-info-win64.h"
  #endif  // V8_OS_WIN64
-@@ -255,6 +256,17 @@ bool CodeRange::InitReservation(v8::PageAllocator* page_allocator,
+@@ -255,6 +256,20 @@ bool CodeRange::InitReservation(v8::PageAllocator* page_allocator,
    }
  #endif  // !defined(V8_OS_WIN)
  
@@ -161,9 +198,12 @@ index 8109348..b91222f 100644
 +    // Committed code pages start RW; write scopes flip the range to RX
 +    // on close. Wasm code is allocated from this same range (see
 +    // wasm-code-manager.cc), so one registration covers both.
++    // Exclude the required writable reserved area (jump table) at the
++    // start: it must stay RW and is not code.
 +    ::v8::base::RegisterJitRange(
-+        reinterpret_cast<void*>(page_allocator_->begin()),
-+        page_allocator_->size());
++        reinterpret_cast<void*>(page_allocator_->begin() +
++                                excluded_allocatable_area_size),
++        page_allocator_->size() - excluded_allocatable_area_size);
 +  }
 +#endif
    return true;

@@ -9,7 +9,7 @@ name: Build iOS JIT NodeMobile (DsPlayer)
 # (CS_DEBUGGED / dynamic-codesigning), start Node normally; otherwise launch it
 # with `--jitless` on argv (which restores the old jitless behaviour).
 #
-# Output: Release asset nodejs-mobile-ios-24.22.1-0-jit2.zip containing
+# Output: Release asset nodejs-mobile-ios-24.22.1-0-jit3.zip containing
 # NodeMobile.xcframework (ios-arm64 only) + include/ (node headers).
 
 on:
@@ -88,10 +88,10 @@ jobs:
         # come from different Xcode/SDK versions and must never be mixed.
         with:
           path: out
-          key: ios-jit-out-v2-${{ runner.arch }}-${{ hashFiles('upstream-base.txt', '.github/actions/materialize/**') }}-${{ github.run_id }}
+          key: ios-jit-out-v3-${{ runner.arch }}-${{ hashFiles('upstream-base.txt', '.github/actions/materialize/**') }}-${{ github.run_id }}
           restore-keys: |
-            ios-jit-out-v2-${{ runner.arch }}-${{ hashFiles('upstream-base.txt', '.github/actions/materialize/**') }}-
-            ios-jit-out-v2-${{ runner.arch }}-
+            ios-jit-out-v3-${{ runner.arch }}-${{ hashFiles('upstream-base.txt', '.github/actions/materialize/**') }}-
+            ios-jit-out-v3-${{ runner.arch }}-
 
       - name: Build NodeMobile (arm64 device, JIT)
         id: build
@@ -118,7 +118,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: out
-          key: ios-jit-out-v2-${{ runner.arch }}-${{ hashFiles('upstream-base.txt', '.github/actions/materialize/**') }}-${{ github.run_id }}
+          key: ios-jit-out-v3-${{ runner.arch }}-${{ hashFiles('upstream-base.txt', '.github/actions/materialize/**') }}-${{ github.run_id }}
 
       - name: Package xcframework
         if: steps.build.outputs.result == 'done'
@@ -133,10 +133,10 @@ jobs:
           ./tools/copy_libnode_headers.sh ios
           cp -R out_ios/libnode/include/* artifacts/include/ || true
           cd artifacts
-          zip -qry ../nodejs-mobile-ios-24.22.1-0-jit2.zip NodeMobile.xcframework include
+          zip -qry ../nodejs-mobile-ios-24.22.1-0-jit3.zip NodeMobile.xcframework include
           cd ..
-          shasum -a 256 nodejs-mobile-ios-24.22.1-0-jit2.zip | tee nodejs-mobile-ios-24.22.1-0-jit2.zip.sha256
-          ls -lh nodejs-mobile-ios-24.22.1-0-jit2.zip
+          shasum -a 256 nodejs-mobile-ios-24.22.1-0-jit3.zip | tee nodejs-mobile-ios-24.22.1-0-jit3.zip.sha256
+          ls -lh nodejs-mobile-ios-24.22.1-0-jit3.zip
 
       - name: Upload artifact
         if: steps.build.outputs.result == 'done'
@@ -144,8 +144,8 @@ jobs:
         with:
           name: nodejs-mobile-ios-jit
           path: |
-            nodejs-mobile-ios-24.22.1-0-jit2.zip
-            nodejs-mobile-ios-24.22.1-0-jit2.zip.sha256
+            nodejs-mobile-ios-24.22.1-0-jit3.zip
+            nodejs-mobile-ios-24.22.1-0-jit3.zip.sha256
           retention-days: 90
 
       - name: Publish release
@@ -155,12 +155,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          TAG="v24.22.1-0-ios-jit2"
+          TAG="v24.22.1-0-ios-jit3"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" nodejs-mobile-ios-24.22.1-0-jit2.zip nodejs-mobile-ios-24.22.1-0-jit2.zip.sha256 --clobber
+            gh release upload "$TAG" nodejs-mobile-ios-24.22.1-0-jit3.zip nodejs-mobile-ios-24.22.1-0-jit3.zip.sha256 --clobber
           else
             gh release create "$TAG" \
-              --title "Node.js 24.22.1 iOS JIT mprotect W^X (DsPlayer)" \
+              --title "Node.js 24.22.1 iOS JIT mprotect W^X v3 committed-subregion flip (DsPlayer)" \
               --notes "JIT-capable NodeMobile.xcframework (iOS arm64) for DsPlayer. TurboFan + Maglev + native WebAssembly compiled in; V8 code memory uses plain anonymous pages flipped RW<->RX via mprotect (no MAP_JIT), for CS_DEBUGGED processes (TrollStore Open with JIT); app chooses --jitless at runtime when JIT is not permitted and --single-threaded in JIT mode." \
-              nodejs-mobile-ios-24.22.1-0-jit2.zip nodejs-mobile-ios-24.22.1-0-jit2.zip.sha256
+              nodejs-mobile-ios-24.22.1-0-jit3.zip nodejs-mobile-ios-24.22.1-0-jit3.zip.sha256
           fi
